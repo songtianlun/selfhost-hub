@@ -10,7 +10,7 @@ tags:
   - "macOS"
 category: "Media Management"
 website: "https://www.reaparr.rocks/"
-image: "https://www.reaparr.rocks/img/logo/reaparr-title-full.png"
+image: "https://raw.githubusercontent.com/Reaparr/Reaparr/refs/heads/dev/export/reaparr/logo/reaparr-full.svg"
 repo: "https://github.com/Reaparr/Reaparr"
 #image: "/placeholder.svg?height=300&width=400"
 ---
