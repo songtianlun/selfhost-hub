@@ -1,0 +1,212 @@
+name: Build and Push Docker Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 'release/**'
+      - 'devel/**'
+      - 'dev/**'
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: zot.skybyte.me
+  IMAGE_NAME: ${{ github.repository }}
+  USERNAME: ${{ secrets.ZOT_USERNAME }}
+  PASSWORD: ${{ secrets.ZOT_PASSWORD }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      VERSION: ${{ steps.get_version.outputs.VERSION }}
+      IMAGE_NAME: ${{ steps.image_meta.outputs.IMAGE_NAME }}
+      TAG_SUFFIXES: ${{ steps.docker_tags.outputs.TAG_SUFFIXES }}
+      KEEL_TAG: ${{ steps.docker_tags.outputs.KEEL_TAG }}
+      PUSH_RECENT: ${{ steps.docker_tags.outputs.PUSH_RECENT }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Normalize Image Name
+        id: image_meta
+        run: |
+          IMAGE_NAME=$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE_NAME=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "Target image: ${{ env.REGISTRY }}/$IMAGE_NAME"
+
+      - name: Get Version
+        id: get_version
+        run: |
+          VERSION=$(git describe --always --tags --abbrev=7 2>/dev/null || echo "dev")
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building version: $VERSION"
+
+      - name: Determine Docker Tags
+        id: docker_tags
+        run: |
+          TAG_SUFFIXES=""
+          KEEL_TAG=""
+          PUSH_RECENT="0"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            # For version tags (v*), push both the version and latest
+            TAG_VERSION=${GITHUB_REF#refs/tags/}
+            TAG_SUFFIXES="${TAG_VERSION},latest"
+            KEEL_TAG="${TAG_VERSION}"
+            PUSH_RECENT="1"
+            echo "Building release: $TAG_VERSION"
+          else
+            # For branches (main, release/*, devel/*, dev/*), push as devel
+            TAG_SUFFIXES="devel"
+            KEEL_TAG="devel"
+            echo "Building development version"
+          fi
+          echo "TAG_SUFFIXES=$TAG_SUFFIXES" >> "$GITHUB_OUTPUT"
+          echo "KEEL_TAG=$KEEL_TAG" >> "$GITHUB_OUTPUT"
+          echo "PUSH_RECENT=$PUSH_RECENT" >> "$GITHUB_OUTPUT"
+          echo "Docker tags: $TAG_SUFFIXES"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Login to Zot Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ env.USERNAME }}
+          password: ${{ env.PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Builds natively on a runner of the target architecture, so no QEMU
+      # emulation is involved. Zot is a strict OCI registry, so image outputs
+      # use OCI media types (`oci-mediatypes=true`), while build cache stays on
+      # GitHub Actions (`type=gha`) to avoid pushing large builder layers over
+      # the network into Zot.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          # Release builds run `pnpm push:recent` during the build. Only do it
+          # on amd64 so the push is not repeated once per architecture.
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.VERSION }}
+            PUSH_ALL=0
+            PUSH_RECENT=${{ matrix.arch == 'amd64' && needs.prepare.outputs.PUSH_RECENT || '0' }}
+          secrets: |
+            gh_token=${{ secrets.GH_TOKEN }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }},push-by-digest=true,name-canonical=true,oci-mediatypes=true,push=true
+          cache-from: type=gha,scope=build-${{ matrix.arch }}
+          cache-to: type=gha,scope=build-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Zot Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ env.USERNAME }}
+          password: ${{ env.PASSWORD }}
+
+      - name: Create OCI manifest index and push
+        working-directory: /tmp/digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }}
+          TAG_SUFFIXES: ${{ needs.prepare.outputs.TAG_SUFFIXES }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          IFS=',' read -ra tag_list <<< "$TAG_SUFFIXES"
+          for suffix in "${tag_list[@]}"; do
+            tag_args+=("-t" "${IMAGE}:${suffix}")
+          done
+          digest_args=()
+          for f in *; do
+            digest_args+=("${IMAGE}@sha256:${f}")
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${digest_args[@]}"
+
+      - name: Inspect image
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }}
+          TAG_SUFFIXES: ${{ needs.prepare.outputs.TAG_SUFFIXES }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra tag_list <<< "$TAG_SUFFIXES"
+          for suffix in "${tag_list[@]}"; do
+            docker buildx imagetools inspect "${IMAGE}:${suffix}"
+          done
+
+      - name: Notify Keel
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }}
+          KEEL_TAG: ${{ needs.prepare.outputs.KEEL_TAG }}
+          KEEL_USER: ${{ secrets.KEEL_USER }}
+          KEEL_PASSWORD: ${{ secrets.KEEL_PASSWORD }}
+        run: |
+          if [[ -z "${KEEL_USER}" || -z "${KEEL_PASSWORD}" ]]; then
+            echo "::notice::KEEL_USER / KEEL_PASSWORD secrets are not configured; skipping Keel webhook."
+            exit 0
+          fi
+          jq -n --arg name "$IMAGE" --arg tag "$KEEL_TAG" '{name: $name, tag: $tag}' |
+            curl --fail-with-body --silent --show-error --retry 3 \
+              --connect-timeout 10 --max-time 60 \
+              -u "${KEEL_USER}:${KEEL_PASSWORD}" \
+              -H 'Content-Type: application/json' \
+              --data @- \
+              'https://keel.skybyte.me/v1/webhooks/native'
