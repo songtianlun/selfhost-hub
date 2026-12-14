@@ -15,17 +15,21 @@ permissions:
   contents: read
 
 env:
-  REGISTRY: zot.skybyte.me
-  IMAGE_NAME: ${{ github.repository }}
-  USERNAME: ${{ secrets.ZOT_USERNAME }}
-  PASSWORD: ${{ secrets.ZOT_PASSWORD }}
+  REGISTRY: docker.io
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/${{ github.event.repository.name }}
+  USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+  TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      # Only the tag suffixes (e.g. "v1.2.3,latest") cross the job boundary.
+      # The full image reference must NOT be a job output: it embeds
+      # DOCKERHUB_USERNAME, and GitHub redacts any output containing a secret
+      # to an empty string. Each job re-attaches the REGISTRY/IMAGE_NAME
+      # prefix locally from env.
       VERSION: ${{ steps.get_version.outputs.VERSION }}
-      IMAGE_NAME: ${{ steps.image_meta.outputs.IMAGE_NAME }}
       TAG_SUFFIXES: ${{ steps.docker_tags.outputs.TAG_SUFFIXES }}
       KEEL_TAG: ${{ steps.docker_tags.outputs.KEEL_TAG }}
       PUSH_RECENT: ${{ steps.docker_tags.outputs.PUSH_RECENT }}
@@ -34,13 +38,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Normalize Image Name
-        id: image_meta
-        run: |
-          IMAGE_NAME=$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
-          echo "IMAGE_NAME=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
-          echo "Target image: ${{ env.REGISTRY }}/$IMAGE_NAME"
 
       - name: Get Version
         id: get_version
@@ -92,21 +89,19 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Login to Zot Registry
+      - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ env.USERNAME }}
-          password: ${{ env.PASSWORD }}
+          password: ${{ env.TOKEN }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       # Builds natively on a runner of the target architecture, so no QEMU
-      # emulation is involved. Zot is a strict OCI registry, so image outputs
-      # use OCI media types (`oci-mediatypes=true`), while build cache stays on
-      # GitHub Actions (`type=gha`) to avoid pushing large builder layers over
-      # the network into Zot.
+      # emulation is involved. Each leg pushes by digest only; the merge job
+      # assembles them into a single tagged multi-arch manifest.
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
@@ -121,9 +116,9 @@ jobs:
             PUSH_RECENT=${{ matrix.arch == 'amd64' && needs.prepare.outputs.PUSH_RECENT || '0' }}
           secrets: |
             gh_token=${{ secrets.GH_TOKEN }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }},push-by-digest=true,name-canonical=true,oci-mediatypes=true,push=true
-          cache-from: type=gha,scope=build-${{ matrix.arch }}
-          cache-to: type=gha,scope=build-${{ matrix.arch }},mode=max
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
 
       - name: Export digest
         env:
@@ -156,17 +151,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to Zot Registry
+      - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ env.USERNAME }}
-          password: ${{ env.PASSWORD }}
+          password: ${{ env.TOKEN }}
 
-      - name: Create OCI manifest index and push
+      - name: Create manifest list and push
         working-directory: /tmp/digests
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           TAG_SUFFIXES: ${{ needs.prepare.outputs.TAG_SUFFIXES }}
         run: |
           set -euo pipefail
@@ -183,7 +178,7 @@ jobs:
 
       - name: Inspect image
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           TAG_SUFFIXES: ${{ needs.prepare.outputs.TAG_SUFFIXES }}
         run: |
           set -euo pipefail
@@ -194,7 +189,7 @@ jobs:
 
       - name: Notify Keel
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ needs.prepare.outputs.IMAGE_NAME }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           KEEL_TAG: ${{ needs.prepare.outputs.KEEL_TAG }}
           KEEL_USER: ${{ secrets.KEEL_USER }}
           KEEL_PASSWORD: ${{ secrets.KEEL_PASSWORD }}
