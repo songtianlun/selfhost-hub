@@ -1,13 +1,13 @@
 ---
 id: proxy-workbench
 name: Proxy Workbench
-description: Finds free HTTP and SOCKS proxies, checks them against your site and serves the working ones through a rotating local gateway.
+description: Free open-source VPN and free HTTP/SOCKS proxies in one app; finds working servers and serves proxies through a local rotating gateway.
 tags:
   - Python
   - Docker
   - AGPL-3.0
 category: Proxy
-website: 'https://davidvoitenko.github.io/proxy-workbench/'
+website: 'https://proxyworkbench.com/'
 repo: 'https://github.com/DavidVoitenko/proxy-workbench'
 ---
 
