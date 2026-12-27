@@ -1,13 +1,13 @@
 ---
 id: proxy-workbench
 name: Proxy Workbench
-description: 自动寻找免费的 HTTP 和 SOCKS 代理，用指定网站逐个检测，并通过本地网关轮换使用可用代理。
+description: 免费开源 VPN 与免费 HTTP/SOCKS 代理集于一体，自动寻找可用服务器，并通过本地网关轮换代理。
 tags:
   - Python
   - Docker
   - AGPL-3.0
 category: 网络工具
-website: 'https://davidvoitenko.github.io/proxy-workbench/'
+website: 'https://proxyworkbench.com/'
 repo: 'https://github.com/DavidVoitenko/proxy-workbench'
 ---
 
